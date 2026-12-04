@@ -21,6 +21,7 @@ package utility
 import chisel3._
 import chisel3.util._
 import chisel3.util.random.LFSR
+import utility.ecc.LinearEcc
 
 abstract class Decoding
 {
@@ -29,12 +30,26 @@ abstract class Decoding
   def correctable: Bool
   def uncorrectable: Bool // If true, correctable should be ignored
   def error = correctable || uncorrectable
+
+  // Cache consumers apply a validated bit mask in one XOR. Keep the
+  // historical corrected output and flags available to other callers.
+  def usableCorrectionMask: UInt = Mux(uncorrectable, 0.U, uncorrected ^ corrected)
+  final def correctedForUse: UInt = uncorrected ^ usableCorrectionMask
+  final def correctedWhen(enable: Bool): UInt = uncorrected ^ Mux(enable, usableCorrectionMask, 0.U)
+
+  // Return the check bits that go with the corrected payload. Hamming
+  // decoders can restore them directly from the syndrome.
+  def restoredChecks(received: UInt, enable: Bool, encode: UInt => UInt): UInt =
+    Mux(enable && correctable && !uncorrectable, encode(correctedForUse), received)
 }
 
 abstract class Code
 {
   def canDetect: Boolean
   def canCorrect: Boolean
+
+  /** Non-poisoned check bits are linear, above an unchanged systematic payload. */
+  def supportsSplitEncoding: Boolean = false
 
   def width(w0: Int): Int
 
@@ -55,6 +70,7 @@ abstract class Code
 
 class IdentityCode extends Code
 {
+  override def supportsSplitEncoding = true
   def canDetect = false
   def canCorrect = false
 
@@ -67,6 +83,7 @@ class IdentityCode extends Code
   def decode(y: UInt) = new Decoding {
     def uncorrected = y
     def corrected = y
+    override def usableCorrectionMask = 0.U(y.getWidth.W)
     def correctable = false.B
     def uncorrectable = false.B
   }
@@ -74,6 +91,7 @@ class IdentityCode extends Code
 
 class ParityCode extends Code
 {
+  override def supportsSplitEncoding = true
   def canDetect = true
   def canCorrect = false
 
@@ -83,6 +101,7 @@ class ParityCode extends Code
   def decode(y: UInt) = new Decoding {
     val uncorrected = y(y.getWidth-2,0)
     val corrected = uncorrected
+    override def usableCorrectionMask = 0.U(uncorrected.getWidth.W)
     val correctable = false.B
     val uncorrectable = y.xorR
   }
@@ -90,6 +109,7 @@ class ParityCode extends Code
 
 class SECCode extends Code
 {
+  override def supportsSplitEncoding = true
   def canDetect = true
   def canCorrect = true
 
@@ -115,64 +135,54 @@ class SECCode extends Code
   //   Indexes typically start at 0, because Computer Science
   // For sanity when reading SRAMs, you want systematic form.
 
-  private def impl(n: Int, k: Int) = {
-    require (n >= 3 && k >= 1 && !isPow2(n))
-    val hamm2sys = IndexedSeq.tabulate(n+1) { i =>
-      if (i == 0) {
-        n /* undefined */
-      } else if (isPow2(i)) {
-        k + log2Ceil(i)
-      } else {
-        i - 1 - log2Ceil(i)
-      }
-    }
-    val sys2hamm = hamm2sys.zipWithIndex.sortBy(_._1).map(_._2).toIndexedSeq
-    def syndrome(j: Int) = {
-      val bit = 1 << j
-      ("b" + Seq.tabulate(n) { i =>
-        if ((sys2hamm(i) & bit) != 0) "1" else "0"
-      }.reverse.mkString).U
-    }
-    (hamm2sys, sys2hamm, syndrome _)
+  private[utility] def rows(k: Int, n: Int): Seq[BigInt] = {
+    require(n >= 3 && k >= 1 && !isPow2(n))
+    LinearEcc.hammingRows(k, n - k)
+  }
+
+  private[utility] def dataFlipMask(k: Int, syndrome: UInt): UInt =
+    VecInit(LinearEcc.hammingPositions(k).map(position => syndrome === position.U)).asUInt
+
+  private[utility] def correct(data: UInt, syndrome: UInt): UInt = {
+    val hits = LinearEcc.hammingPositions(data.getWidth).map(position => syndrome === position.U)
+    data ^ VecInit(hits).asUInt
+  }
+
+  private[utility] def decodeSyndrome(data: UInt, syndrome: UInt): Decoding = new Decoding {
+    private val n = data.getWidth + syndrome.getWidth
+    val uncorrected = data
+    override val usableCorrectionMask = dataFlipMask(data.getWidth, syndrome)
+    val corrected = data ^ usableCorrectionMask
+    val correctable = syndrome.orR
+    val uncorrectable = if (poisonous(n)) { syndrome > n.U } else { false.B }
+    override def restoredChecks(received: UInt, enable: Bool, encode: UInt => UInt): UInt =
+      received ^ Mux(enable && PopCount(syndrome) === 1.U, syndrome, 0.U)
   }
 
   def encode(x: UInt, poison: Bool = false.B) = {
     val k = x.getWidth
     val n = width(k)
-    val (_, _, syndrome) = impl(n, k)
-
     require ((poison.isLit && poison.litValue == 0) || poisonous(n), s"SEC code of length ${n} cannot be poisoned")
 
     /* By setting the entire syndrome on poison, the corrected bit falls off the end of the code */
-    val syndromeUInt = VecInit.tabulate(n-k) { j => (syndrome(j)(k-1, 0) & x).xorR ^ poison }.asUInt
-    Cat(syndromeUInt, x)
+    val checks = LinearEcc.parityRows(x, rows(k, n)) ^ Fill(n - k, poison)
+    Cat(checks, x)
   }
 
-  def decode(y: UInt) = new Decoding {
+  def decode(y: UInt): Decoding = {
     val n = y.getWidth
     val k = n - log2Ceil(n)
-    val (_, sys2hamm, syndrome) = impl(n, k)
-
-    val syndromeUInt = VecInit.tabulate(n-k) { j => (syndrome(j) & y).xorR }.asUInt
-
-    val hammBadBitOH = UIntToOH(syndromeUInt, n+1)
-    val sysBadBitOH = VecInit.tabulate(k) { i => hammBadBitOH(sys2hamm(i)) }.asUInt
-
-    val uncorrected = y(k-1, 0)
-    val corrected = uncorrected ^ sysBadBitOH
-    val correctable = syndromeUInt.orR
-    val uncorrectable = if (poisonous(n)) { syndromeUInt > n.U } else { false.B }
+    decodeSyndrome(y(k - 1, 0), LinearEcc.syndrome(y, k, rows(k, n)))
   }
 }
 
 class SECDEDCode extends Code
 {
+  override def supportsSplitEncoding = true
   def canDetect = true
   def canCorrect = true
 
   private val sec = new SECCode
-  private val par = new ParityCode
-
   def width(k: Int) = sec.width(k)+1
   def encode(x: UInt, poison: Bool = false.B) = {
     // toggling two bits ensures the error is uncorrectable
@@ -180,19 +190,25 @@ class SECDEDCode extends Code
     // bit from SEC (the highest); correcting it does not affect
     // corrected == uncorrected. the second toggled bit is the
     // parity bit, which also does not appear in the decoding
-    val toggle_lo = Cat(poison.asUInt, poison.asUInt)
-    val toggle_hi = toggle_lo << (sec.width(x.getWidth)-1)
-    par.encode(sec.encode(x)) ^ toggle_hi
+    val k = x.getWidth
+    val n = sec.width(k)
+    val rows = sec.rows(k, n)
+    val toggle = Cat(poison, poison) << (n - 1)
+    Cat(LinearEcc.overallCheck(x, rows), LinearEcc.parityRows(x, rows), x) ^ toggle
   }
-  def swizzle(x: UInt) = par.swizzle(sec.swizzle(x))
-  def decode(x: UInt) = new Decoding {
-    val secdec = sec.decode(x(x.getWidth-2,0))
-    val pardec = par.decode(x)
+  def swizzle(x: UInt) = Cat(false.B, sec.swizzle(x))
 
-    val uncorrected = secdec.uncorrected
-    val corrected = secdec.corrected
-    val correctable = pardec.uncorrectable
-    val uncorrectable = !pardec.uncorrectable && secdec.correctable
+  private[utility] def decodeSyndrome(data: UInt, syndrome: UInt, odd: Bool): Decoding = new Decoding {
+    val uncorrected = data
+    val corrected = sec.correct(data, syndrome)
+    val correctable = odd
+    val uncorrectable = !odd && syndrome.orR
+  }
+
+  def decode(word: UInt): Decoding = {
+    val n = word.getWidth - 1
+    val k = n - log2Ceil(n)
+    decodeSyndrome(word(k - 1, 0), LinearEcc.syndrome(word, k, sec.rows(k, n)), word.xorR)
   }
 }
 
@@ -225,6 +241,8 @@ object Code {
     case "parity" => new ParityCode
     case "sec" => new SECCode
     case "secded" => new SECDEDCode
+    case name if ecc.HsiaoSecdedCode.isName(name) => ecc.HsiaoSecdedCode.fromString(name)
+    case name if ecc.AraCode.isName(name) => ecc.AraCode.fromString(name)
     case _ => throw new IllegalArgumentException("Unknown ECC type")
   }
 }
